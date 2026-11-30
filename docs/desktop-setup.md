@@ -149,6 +149,20 @@ opencode service restart
 opencode -c
 ```
 
+T3 Code is a special case: it starts a private OpenCode server with
+`opencode-cli.exe serve --hostname=127.0.0.1 --port=<ephemeral-port>`. The shared
+service restart above does not restart that private server or clear its cached
+SDK. Find the port in the T3-owned `opencode-cli.exe` command line, then reload
+that server's locations:
+
+```powershell
+opencode api --server http://127.0.0.1:<port> post /api/location/reload
+```
+
+Fully quitting and reopening T3 Code also clears the private server. On
+2026-11-28 this location reload restarted the T3 backend's plugin instances and
+a live `vibe-oidc/zai-glm-5-3` request succeeded immediately afterward.
+
 If `opencode` is not on PATH, use the bundled CLI path described above for
 `service restart`. Fully quit/reopen Desktop afterward if using its interface.
 Restarting the service interrupts active OpenCode work. Ctrl+C followed by

@@ -4,8 +4,23 @@ import { PassThrough, Writable } from "node:stream";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { StdioBridge, BridgeError } from "../src/bridge.js";
 import type { BridgeRuntime } from "../src/bridge.js";
+import { createModelCatalog } from "../src/models.js";
 const audience = "https://inference.example.test";
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+async function flushUntil(predicate: () => boolean, label: string, attempts = 1_000): Promise<void> {
+  for (let i = 0; i < attempts && !predicate(); i++) await Promise.resolve();
+  expect(predicate(), label).toBe(true);
+}
+async function waitFor<T>(promise: Promise<T>, label: string, attempts = 1_000): Promise<T> {
+  let settled = false;
+  let outcome: { ok: true; value: T } | { ok: false; error: unknown } | undefined;
+  void promise.then(value => { settled = true; outcome = { ok: true, value }; }, error => { settled = true; outcome = { ok: false, error }; });
+  for (let i = 0; i < attempts && !settled; i++) await Promise.resolve();
+  expect(settled, label).toBe(true);
+  if (!outcome) throw new Error(label);
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
+}
 function fixture() {
   let now = 1_700_000_000_000, tick = 0, kills = 0, autoHello = true;
   const timers = new Map<number, { fn: () => void; at: number }>();
@@ -77,6 +92,54 @@ test("resolve timeout rejects siblings; lazy restart never starts login", async 
   expect(f.children).toHaveLength(1); await f.start(); expect(f.children).toHaveLength(2);
   expect(c.requests.map(r => r.method)).not.toContain("login.start");
 });
+test("superseding catalog discovery does not retire the shared helper or cancel inference", async () => {
+  const f = fixture();
+  const c = await f.start();
+  const base = audience + "/v1";
+  const model = (id: string) => ({ id, name: id, capabilities: { tools: false, input: ["text"], output: ["text"] }, limit: { context: 8192, output: 1024 }, time: { released: 1 }, status: "active", cost: [{ input: 1, output: 2, cache: { read: 0, write: 0 } }] });
+  const inference = f.bridge.request("resolve", { target_url: audience + "/v1/chat/completions" }).catch(error => error);
+  await flush();
+  const inferenceRequest = c.requests.at(-1)!;
+  let discoveryCalls = 0;
+  const catalog = createModelCatalog({
+    active: async () => ({ type: "credential", id: "one", method: "key", label: "Vibe" }),
+    reload: async () => {}, baseURL: base, metadata: {}, report: () => {}, bridge: f.bridge,
+    fetch: async (input, init) => {
+      discoveryCalls++;
+      if (discoveryCalls === 1) {
+        await f.bridge.request("resolve", { target_url: String(input) }, init?.signal ?? undefined);
+        return Response.json({ data: [model("stale")] });
+      }
+      return Response.json({ data: [model("fresh")] });
+    },
+  });
+  const first = catalog.refresh().catch(error => error);
+  await flushUntil(() => c.requests.filter(request => request.method === "status").length >= 2, "first catalog status starts");
+  const firstStatus = c.requests.filter(request => request.method === "status")[1]!;
+  c.reply(firstStatus.id, { signed_in: true, config_match: true });
+  await flushUntil(() => c.requests.some(request => request.method === "resolve" && request.params.target_url === base + "/models"), "first discovery reaches credential resolve");
+  const second = catalog.refresh();
+  await flushUntil(() => f.kills > 0 || c.requests.filter(request => request.method === "status").length >= 3, "replacement starts without retiring the shared helper");
+  expect(f.kills).toBe(0);
+  expect(c.requests.some(request => request.id === inferenceRequest.id)).toBe(true);
+  const statuses = c.requests.filter(request => request.method === "status");
+  c.reply(statuses[2]!.id, { signed_in: true, config_match: true });
+  await waitFor(second, "replacement discovery settles without aborting shared session");
+  expect(catalog.snapshot.models.map(item => String(item.id))).toEqual(["fresh"]);
+  expect(await first).toBeUndefined();
+  const discoveryResolve = c.requests.find(request => request.method === "resolve" && request.params.target_url === base + "/models")!;
+  c.reply(discoveryResolve.id, { target: base + "/models", headers: { authorization: "Bearer synthetic" }, expires_at: Date.now() / 1000 + 60, revision: "one" });
+  c.reply(inferenceRequest.id, { target: audience + "/v1/chat/completions", headers: { authorization: "Bearer synthetic" }, expires_at: Date.now() / 1000 + 60, revision: "one" });
+  expect(await inference).toMatchObject({ target: audience + "/v1/chat/completions" });
+  expect(f.kills).toBe(0);
+  catalog.close();
+  const closing = f.bridge.dispose();
+  await flush();
+  c.reply(c.requests.at(-1)!.id, { closed: true });
+  c.process.emit("exit", 0);
+  await closing;
+});
+
 test("resolve abort retires owned helper and rejects pending", async () => {
   const f = fixture(); await f.start(); const controller = new AbortController();
   const a = f.bridge.request("resolve", { target_url: audience }, controller.signal).catch(e => e);

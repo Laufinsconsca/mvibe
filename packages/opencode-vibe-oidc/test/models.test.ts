@@ -90,16 +90,23 @@ test("operator fields cannot inject destinations, IDs or credentials", async () 
 function catalogFixture(options: ModelCatalogOptions = {}) {
   type Input = Parameters<typeof createModelCatalog>[0];
   let connection: Awaited<ReturnType<Input["active"]>>;
-  let signedIn = true, configMatch = true, statuses = 0, reloads = 0, broken = false;
+  let signedIn = true, configMatch = true, statuses = 0, reloads = 0, activeCalls = 0, broken = false;
+  let statusHook: (() => Promise<{ signed_in: boolean; config_match: boolean }>) | undefined;
+  let reloadHook: (() => Promise<void>) | undefined;
   const messages: string[] = [], requests: Request[] = [], statusSignals: AbortSignal[] = [];
   let respond: Input["fetch"] = async request => { requests.push(new Request(request)); return Response.json({ data: [{ id: "m", ...metadata }] }); };
   const catalog = createModelCatalog({
-    active: async () => connection, reload: async () => { reloads++; }, baseURL: base, metadata: {}, report: message => messages.push(message),
-    bridge: { request: async (_method: "status", _params: Record<string, never>, signal?: AbortSignal) => { statuses++; if (signal) statusSignals.push(signal); if (broken) throw new Error("SECRET helper failure"); return { signed_in: signedIn, config_match: configMatch }; } } as Input["bridge"],
+    active: async () => { activeCalls++; return connection; }, reload: async () => { reloads++; await reloadHook?.(); }, baseURL: base, metadata: {}, report: message => messages.push(message),
+    bridge: { request: async (_method: "status", _params: Record<string, never>, signal?: AbortSignal) => { statuses++; if (signal) statusSignals.push(signal); if (broken) throw new Error("SECRET helper failure"); return statusHook ? statusHook() : { signed_in: signedIn, config_match: configMatch }; } } as Input["bridge"],
     fetch: (request, init) => respond(request, init),
     ...options,
   });
-  return { catalog, messages, requests, connect: (id = "one") => { connection = { type: "credential", id, method: "key", label: "Vibe" }; }, disconnect: () => { connection = undefined; }, signedOut: (value = true) => { signedIn = !value; }, mismatch: () => { configMatch = false; }, failHelper: (value = true) => { broken = value; }, respond: (fn: Input["fetch"]) => { respond = fn; }, statusSignals: () => statusSignals, statuses: () => statuses, reloads: () => reloads };
+  return { catalog, messages, requests, connect: (id = "one") => { connection = { type: "credential", id, method: "key", label: "Vibe" }; }, disconnect: () => { connection = undefined; }, signedOut: (value = true) => { signedIn = !value; }, mismatch: () => { configMatch = false; }, failHelper: (value = true) => { broken = value; }, respond: (fn: Input["fetch"]) => { respond = fn; }, status: (fn: () => Promise<{ signed_in: boolean; config_match: boolean }>) => { statusHook = fn; }, reload: (fn: () => Promise<void>) => { reloadHook = fn; }, statusSignals: () => statusSignals, statuses: () => statuses, reloads: () => reloads, activeCalls: () => activeCalls };
+}
+
+async function flushUntil(predicate: () => boolean, label: string, attempts = 1_000): Promise<void> {
+  for (let i = 0; i < attempts && !predicate(); i++) await Promise.resolve();
+  expect(predicate(), label).toBe(true);
 }
 
 /** Manual deadline clock mirroring the catalog timer seam; no real timer ever fires. */
@@ -116,6 +123,31 @@ function fakeClock(): FakeClock {
     clearedCount: () => cleared,
     delays,
   };
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(count = 50): Promise<void> {
+  for (let i = 0; i < count; i++) await Promise.resolve();
+}
+
+async function waitFor<T>(promise: Promise<T>, label: string, attempts = 1_000): Promise<T> {
+  let settled = false;
+  let outcome: { ok: true; value: T } | { ok: false; error: unknown } | undefined;
+  void promise.then(
+    value => { settled = true; outcome = { ok: true, value }; },
+    error => { settled = true; outcome = { ok: false, error }; },
+  );
+  for (let i = 0; i < attempts && !settled; i++) await Promise.resolve();
+  expect(settled, label).toBe(true);
+  if (!outcome) throw new Error(label);
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
 }
 
 test("late metadata remaps only current authenticated inventory without refetch and clears on disconnect", async () => {
@@ -148,6 +180,32 @@ test("late metadata remaps only current authenticated inventory without refetch 
   expect(requests).toBe(1);
   catalog.close();
 });
+test("completed refresh races do not retain superseded inventories", async () => {
+  const f = catalogFixture();
+  f.connect();
+  const retained = new Set<WeakRef<object>>();
+  for (const id of ["one", "two", "three"]) {
+    let capabilities!: { tools: boolean; input: string[]; output: string[] };
+    capabilities = { tools: false, input: ["text"], output: ["text"] };
+    retained.add(new WeakRef(capabilities));
+    f.respond(async () => ({
+      ok: true,
+      json: async () => ({ data: [{ id, name: id, capabilities, limit: { context: 8192, output: 1024 }, time: { released: 1 }, status: "active", cost: [{ input: 1, output: 2, cache: { read: 0, write: 0 } }] }] }),
+    }) as Response);
+    await f.catalog.refresh();
+  }
+  try {
+    for (let attempt = 0; attempt < 20 && [...retained].slice(0, -1).some(reference => reference.deref() !== undefined); attempt++) {
+      Bun.gc(true);
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+    expect([...retained].slice(0, -1).every(reference => reference.deref() === undefined)).toBe(true);
+    expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["three"]);
+  } finally {
+    f.catalog.close();
+  }
+});
+
 test("disconnected registration never starts helper or fetch; connection enables bound catalog", async () => {
   const f = catalogFixture(); await f.catalog.refresh();
   expect(f.statuses()).toBe(0); expect(f.requests).toEqual([]); expect(f.catalog.snapshot.models).toEqual([]);
@@ -163,13 +221,15 @@ test("initial discovery awaits a superseding refresh until the latest generation
   f.respond(async () => { await new Promise<void>(resolve => releases.push(resolve)); return Response.json({ data: [{ id: "m", ...metadata }] }); });
   let settled = false;
   const initial = f.catalog.refresh().then(() => { settled = true; });
-  while (releases.length < 1) await Promise.resolve();
+  await flushUntil(() => releases.length >= 1, "first discovery starts");
+  const firstStatusSignal = f.statusSignals()[0];
   const replacement = f.catalog.refresh();
-  while (releases.length < 2) await Promise.resolve();
+  await flushUntil(() => releases.length >= 2, "replacement discovery starts");
+  expect(firstStatusSignal?.aborted).toBe(false);
   releases[0]!();
   for (let i = 0; i < 30; i++) await Promise.resolve();
   try { expect(settled).toBe(false); }
-  finally { releases[1]!(); await Promise.all([initial, replacement]); }
+  finally { releases[1]!(); await waitFor(Promise.all([initial, replacement]), "superseding refreshes settle"); }
   expect(f.catalog.snapshot.models).toHaveLength(1);
 });
 
@@ -178,11 +238,11 @@ test("same-connection refresh preserves inventory until atomic replacement", asy
   let release!: () => void;
   f.respond(async () => { await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "replacement", ...metadata }] }); });
   const refresh = f.catalog.refresh();
-  while (!release) await Promise.resolve();
+  await flushUntil(() => Boolean(release), "gated operation starts");
   try {
     expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["m"]);
     expect(f.reloads()).toBe(1);
-  } finally { release(); await refresh; }
+  } finally { release(); await waitFor(refresh, "refresh settles"); }
   expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["replacement"]);
   expect(f.reloads()).toBe(2);
 });
@@ -210,15 +270,15 @@ test("helper setup failure is actionable but does not prevent provider registrat
 test("connection changes while discovery waits cannot publish another account's inventory", async () => {
   const f = catalogFixture(); f.connect(); let release!: () => void;
   f.respond(async () => { await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "m", ...metadata }] }); });
-  const refresh = f.catalog.refresh(); while (!release) await Promise.resolve();
-  f.connect("two"); release(); await refresh;
+  const refresh = f.catalog.refresh(); await flushUntil(() => Boolean(release), "gated operation starts");
+  f.connect("two"); release(); await waitFor(refresh, "refresh settles");
   expect(f.catalog.snapshot).toEqual({ models: [] });
 });
 test("cleanup aborts in-flight discovery and prevents late catalog publication", async () => {
   const f = catalogFixture(); f.connect(); let release!: () => void; let signal: AbortSignal | null | undefined;
   f.respond(async (_request, init) => { signal = init?.signal; await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "m", ...metadata }] }); });
-  const refresh = f.catalog.refresh(); while (!release) await Promise.resolve();
-  f.catalog.close(); expect(signal?.aborted).toBe(true); release(); await refresh;
+  const refresh = f.catalog.refresh(); await flushUntil(() => Boolean(release), "gated operation starts");
+  f.catalog.close(); expect(signal?.aborted).toBe(true); release(); await waitFor(refresh, "refresh settles");
   expect(f.catalog.snapshot).toEqual({ models: [] }); await f.catalog.refresh(); expect(f.statuses()).toBe(1);
 });
 
@@ -232,7 +292,7 @@ test("deadline expiry abandons the attempt, keeps the last-good list and never a
   let release!: () => void; let fetchSignal: AbortSignal | null | undefined;
   f.respond(async (_request, init) => { fetchSignal = init?.signal; await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "late", ...metadata }] }); });
   const refresh = f.catalog.refresh();
-  while (!release) await Promise.resolve();
+  await flushUntil(() => Boolean(release), "gated operation starts");
   expect(clock.pending()).toBe(1);
   expect(clock.fire()).toBe(true);
   expect(f.messages).toContain("Model discovery timed out after 1s; kept the last known model list.");
@@ -241,9 +301,487 @@ test("deadline expiry abandons the attempt, keeps the last-good list and never a
   expect(f.statusSignals().at(-1)?.aborted).toBe(false);
   expect(clock.pending()).toBe(0);
   release();
-  await refresh;
+  await waitFor(refresh, "refresh settles");
   expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["m"]);
   expect(f.reloads()).toBe(1);
+});
+
+test("discovery deadline is cleared before catalog publication", async () => {
+  const clock = fakeClock();
+  const f = catalogFixture({ deadlineMs: 1_000, timer: clock });
+  f.connect();
+  await f.catalog.refresh();
+  let release!: () => void;
+  let reloadStarted = false;
+  f.reload(async () => { reloadStarted = true; await new Promise<void>(resolve => { release = resolve; }); });
+  f.respond(async () => Response.json({ data: [{ id: "replacement", ...metadata }] }));
+  let settled = false;
+  const refresh = f.catalog.refresh().then(() => { settled = true; });
+  try {
+    await flushUntil(() => reloadStarted, "catalog reload starts");
+    expect(clock.pending()).toBe(0);
+    expect(clock.fire()).toBe(false);
+    expect(settled).toBe(false);
+    release();
+    await waitFor(refresh, "refresh settles");
+    expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["replacement"]);
+  } finally {
+    release?.();
+    await waitFor(refresh, "refresh settles");
+    f.catalog.close();
+  }
+});
+
+test("candidate reload failure restores the last-good catalog", async () => {
+  const f = catalogFixture();
+  f.connect();
+  await f.catalog.refresh();
+  let fail = true;
+  f.reload(async () => { if (fail) { fail = false; throw new Error("SECRET reload failure"); } });
+  f.respond(async () => Response.json({ data: [{ id: "replacement", ...metadata }] }));
+  await f.catalog.refresh();
+  expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["m"]);
+  expect(f.messages.join()).toContain("Model catalog unavailable");
+  expect(f.messages.join()).not.toContain("SECRET");
+  f.catalog.close();
+});
+
+test("failed replacement rolls back to the last committed catalog, not a hung candidate", async () => {
+  const f = catalogFixture();
+  f.connect();
+  await f.catalog.refresh();
+  const candidateError = new Error("candidate reload failed");
+  const replacementError = new Error("replacement reload failed");
+  const releaseCandidate = deferred();
+  let candidateReloadStarted = false;
+  let publicationAttempts = 0;
+  f.reload(async () => {
+    if (++publicationAttempts === 1) {
+      candidateReloadStarted = true;
+      await releaseCandidate.promise;
+      throw candidateError;
+    }
+    if (publicationAttempts === 2) throw replacementError;
+  });
+  f.respond(async () => Response.json({ data: [{ id: "uncommitted-candidate", ...metadata }] }));
+  const first = f.catalog.refresh();
+  try {
+    await flushUntil(() => candidateReloadStarted, "candidate publication starts");
+    f.respond(async () => Response.json({ data: [{ id: "replacement", ...metadata }] }));
+    const second = f.catalog.refresh();
+    await waitFor(second, "replacement refresh settles");
+    expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["m"]);
+    releaseCandidate.reject(candidateError);
+    await waitFor(first, "superseded refresh settles");
+    await flushMicrotasks();
+    expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["m"]);
+  } finally {
+    releaseCandidate.resolve();
+    await waitFor(Promise.allSettled([first]), "superseded refresh settles during cleanup");
+    f.catalog.close();
+  }
+});
+
+test("deadline expiry settles refresh without waiting for late discovery", async () => {
+  const clock = fakeClock();
+  const f = catalogFixture({ deadlineMs: 1_000, timer: clock });
+  f.connect();
+  let release!: () => void;
+  f.respond(async () => { await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "late", ...metadata }] }); });
+  let settled = false;
+  const refresh = f.catalog.refresh().then(() => { settled = true; });
+  try {
+    await flushUntil(() => Boolean(release), "gated operation starts");
+    clock.fire();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(settled).toBe(true);
+    expect(f.catalog.snapshot.models).toEqual([]);
+    const activeAtTimeout = f.activeCalls();
+    release();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(f.activeCalls()).toBe(activeAtTimeout);
+    await waitFor(refresh, "refresh settles");
+  } finally {
+    release();
+    await waitFor(refresh, "refresh settles");
+    f.catalog.close();
+  }
+});
+
+test("timed-out status cannot start a late discovery request", async () => {
+  const clock = fakeClock();
+  const f = catalogFixture({ deadlineMs: 1_000, timer: clock });
+  f.connect();
+  let release!: () => void;
+  let statusStarted = false;
+  f.status(async () => { statusStarted = true; await new Promise<void>(resolve => { release = resolve; }); return { signed_in: true, config_match: true }; });
+  const refresh = f.catalog.refresh();
+  try {
+    await flushUntil(() => statusStarted, "status request starts");
+    clock.fire();
+    await waitFor(refresh, "refresh settles");
+    release();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(f.requests).toEqual([]);
+  } finally {
+    release?.();
+    await waitFor(refresh, "refresh settles");
+    f.catalog.close();
+  }
+});
+
+test("close settles refresh when discovery ignores abort", async () => {
+  const f = catalogFixture();
+  f.connect();
+  let release!: () => void;
+  f.respond(async () => { await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "late", ...metadata }] }); });
+  let settled = false;
+  const refresh = f.catalog.refresh().then(() => { settled = true; });
+  try {
+    await flushUntil(() => Boolean(release), "gated operation starts");
+    f.catalog.close();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(settled).toBe(true);
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+  } finally {
+    release?.();
+    await waitFor(refresh, "refresh settles");
+  }
+});
+
+test("close settles refresh when catalog publication ignores abort", async () => {
+  const f = catalogFixture();
+  f.connect();
+  await f.catalog.refresh();
+  let release!: () => void;
+  let reloadStarted = false;
+  f.reload(async () => { reloadStarted = true; await new Promise<void>(resolve => { release = resolve; }); });
+  f.respond(async () => Response.json({ data: [{ id: "replacement", ...metadata }] }));
+  let settled = false;
+  const refresh = f.catalog.refresh().then(() => { settled = true; });
+  try {
+    await flushUntil(() => reloadStarted, "catalog reload starts");
+    f.catalog.close();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(settled).toBe(true);
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+  } finally {
+    release?.();
+    await waitFor(refresh, "refresh settles");
+  }
+});
+
+test("close aborts superseded discovery and settles overlapping refreshes", async () => {
+  const f = catalogFixture();
+  f.connect();
+  let releaseDiscovery!: () => void;
+  let staleSignal: AbortSignal | null | undefined;
+  f.respond(async (_request, init) => {
+    staleSignal = init?.signal;
+    await new Promise<void>(resolve => { releaseDiscovery = resolve; });
+    return Response.json({ data: [{ id: "stale", ...metadata }] });
+  });
+  const first = f.catalog.refresh();
+  await flushUntil(() => Boolean(staleSignal), "superseded discovery starts");
+  let releaseReload!: () => void;
+  let reloadStarted = false;
+  f.reload(async () => { reloadStarted = true; await new Promise<void>(resolve => { releaseReload = resolve; }); });
+  f.respond(async () => Response.json({ data: [{ id: "fresh", ...metadata }] }));
+  const second = f.catalog.refresh();
+  try {
+    await flushUntil(() => reloadStarted, "replacement publication starts");
+    expect(staleSignal?.aborted).toBe(false);
+    f.catalog.close();
+    expect(staleSignal?.aborted).toBe(true);
+    await waitFor(Promise.allSettled([first, second]), "overlapping refreshes settle on close");
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+  } finally {
+    releaseDiscovery();
+    releaseReload();
+    await waitFor(Promise.allSettled([first, second]), "overlapping refreshes settle during cleanup");
+  }
+});
+
+test("superseded candidate reload failure rolls back before replacement timeout", async () => {
+  const clock = fakeClock();
+  const f = catalogFixture({ deadlineMs: 1_000, timer: clock });
+  f.connect();
+  await f.catalog.refresh();
+  let rejectReload!: () => void;
+  let releaseDiscovery!: () => void;
+  let candidateReloadStarted = false;
+  let publicationAttempts = 0;
+  f.reload(async () => {
+    if (++publicationAttempts === 1) {
+      candidateReloadStarted = true;
+      await new Promise<void>(resolve => { rejectReload = resolve; });
+      throw new Error("SECRET candidate reload failure");
+    }
+  });
+  f.respond(async () => Response.json({ data: [{ id: "candidate", ...metadata }] }));
+  const first = f.catalog.refresh();
+  try {
+    await flushUntil(() => candidateReloadStarted, "candidate reload starts");
+    let replacementDiscoveryStarted = false;
+    f.respond(async () => {
+      replacementDiscoveryStarted = true;
+      await new Promise<void>(resolve => { releaseDiscovery = resolve; });
+      return Response.json({ data: [{ id: "replacement", ...metadata }] });
+    });
+    const second = f.catalog.refresh();
+    await flushUntil(() => replacementDiscoveryStarted, "replacement discovery starts");
+    rejectReload();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    clock.fire();
+    releaseDiscovery();
+    await waitFor(Promise.all([first, second]), "overlapping refreshes settle");
+    expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["m"]);
+    expect(f.messages.join()).not.toContain("SECRET");
+  } finally {
+    rejectReload?.();
+    releaseDiscovery?.();
+    await waitFor(Promise.allSettled([first]), "superseded refresh settles during cleanup");
+    f.catalog.close();
+  }
+});
+
+test("refresh follows a replacement after the superseded publication rejects", async () => {
+  const f = catalogFixture();
+  f.connect();
+  await f.catalog.refresh();
+  const candidateError = new Error("candidate publication failed");
+  const rollbackError = new Error("candidate rollback failed");
+  const candidateReloadStarted = deferred();
+  const releaseCandidate = deferred();
+  const replacementDiscoveryStarted = deferred();
+  const releaseReplacement = deferred();
+  let publicationAttempts = 0;
+  f.reload(async () => {
+    if (++publicationAttempts === 1) {
+      candidateReloadStarted.resolve();
+      await releaseCandidate.promise;
+      throw candidateError;
+    }
+    if (publicationAttempts === 2) throw rollbackError;
+  });
+  f.respond(async () => Response.json({ data: [{ id: "candidate", ...metadata }] }));
+  let firstSettled = false;
+  const first = f.catalog.refresh().then(
+    () => { firstSettled = true; return "resolved" as const; },
+    error => { firstSettled = true; return error; },
+  );
+  try {
+    await waitFor(candidateReloadStarted.promise, "candidate reload starts");
+    f.respond(async () => {
+      replacementDiscoveryStarted.resolve();
+      await releaseReplacement.promise;
+      return Response.json({ data: [{ id: "replacement", ...metadata }] });
+    });
+    const second = f.catalog.refresh();
+    await waitFor(replacementDiscoveryStarted.promise, "replacement discovery starts");
+    releaseCandidate.resolve();
+    await flushMicrotasks();
+    expect(firstSettled).toBe(false);
+    releaseReplacement.resolve();
+    await waitFor(second, "replacement refresh settles");
+    expect(await waitFor(first, "superseded refresh settles")).toBe("resolved");
+    expect(f.catalog.snapshot.models.map(model => String(model.id))).toEqual(["replacement"]);
+  } finally {
+    releaseCandidate.resolve();
+    releaseReplacement.resolve();
+    await waitFor(first, "superseded refresh settles");
+    f.catalog.close();
+  }
+});
+
+test("account switch clears the previous inventory before discovery timeout", async () => {
+  const clock = fakeClock();
+  const f = catalogFixture({ deadlineMs: 1_000, timer: clock });
+  f.connect();
+  await f.catalog.refresh();
+  f.connect("two");
+  let release!: () => void;
+  let discoveryStarted = false;
+  f.respond(async () => {
+    discoveryStarted = true;
+    await new Promise<void>(resolve => { release = resolve; });
+    return Response.json({ data: [{ id: "new-account", ...metadata }] });
+  });
+  const refresh = f.catalog.refresh();
+  try {
+    await flushUntil(() => discoveryStarted, "discovery starts");
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+    clock.fire();
+    release();
+    await waitFor(refresh, "refresh settles");
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+  } finally {
+    release?.();
+    await waitFor(refresh, "refresh settles");
+    f.catalog.close();
+  }
+});
+
+test("account-switch invalidation publication is outside the discovery deadline", async () => {
+  const clock = fakeClock();
+  const f = catalogFixture({ deadlineMs: 1_000, timer: clock });
+  f.connect();
+  await f.catalog.refresh();
+  f.connect("two");
+  let release!: () => void;
+  let clearReloadStarted = false;
+  let publicationAttempts = 0;
+  f.reload(async () => {
+    if (++publicationAttempts === 1) {
+      clearReloadStarted = true;
+      await new Promise<void>(resolve => { release = resolve; });
+    }
+  });
+  const refresh = f.catalog.refresh();
+  try {
+    for (let i = 0; i < 100 && !clearReloadStarted; i++) await Promise.resolve();
+    expect(clearReloadStarted).toBe(true);
+    expect(clock.pending()).toBe(0);
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+    release();
+    await waitFor(refresh, "refresh settles");
+    expect(f.catalog.snapshot.sourceConnection).toMatchObject({ id: "two" });
+  } finally {
+    release?.();
+    await waitFor(refresh, "refresh settles");
+    f.catalog.close();
+  }
+});
+
+test("clear reload failure keeps the catalog empty after successful retry", async () => {
+  const f = catalogFixture();
+  f.connect();
+  await f.catalog.refresh();
+  f.disconnect();
+  let fail = true;
+  f.reload(async () => { if (fail) { fail = false; throw new Error("SECRET clear reload failure"); } });
+  await f.catalog.refresh();
+  expect(f.catalog.snapshot).toEqual({ models: [] });
+  expect(f.messages.join()).toContain("Model catalog unavailable");
+  expect(f.messages.join()).not.toContain("SECRET");
+  f.catalog.close();
+});
+
+test("clear reload failure keeps the catalog empty when retry also fails", async () => {
+  const f = catalogFixture();
+  f.connect();
+  await f.catalog.refresh();
+  f.disconnect();
+  const candidateError = new Error("candidate clear reload failed");
+  const rollbackError = new Error("clear retry reload failed");
+  let publicationAttempts = 0;
+  f.reload(async () => { throw ++publicationAttempts === 1 ? candidateError : rollbackError; });
+  await expect(f.catalog.refresh()).rejects.toBe(candidateError);
+  expect(publicationAttempts).toBe(2);
+  expect(f.catalog.snapshot).toEqual({ models: [] });
+  f.catalog.close();
+});
+
+test("account switch clear failure cannot restore the previous account on timeout", async () => {
+  const clock = fakeClock();
+  const f = catalogFixture({ deadlineMs: 1_000, timer: clock });
+  f.connect();
+  await f.catalog.refresh();
+  f.connect("two");
+  let release!: () => void;
+  let discoveryStarted = false;
+  let publicationAttempts = 0;
+  f.reload(async () => { if (++publicationAttempts === 1) throw new Error("SECRET clear reload failure"); });
+  f.respond(async () => {
+    discoveryStarted = true;
+    await new Promise<void>(resolve => { release = resolve; });
+    return Response.json({ data: [{ id: "new-account", ...metadata }] });
+  });
+  const refresh = f.catalog.refresh();
+  try {
+    await flushUntil(() => discoveryStarted, "new account discovery starts after clear retry");
+    expect(publicationAttempts).toBe(2);
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+    clock.fire();
+    release();
+    await waitFor(refresh, "refresh settles");
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+  } finally {
+    release?.();
+    await waitFor(refresh, "refresh settles");
+    f.catalog.close();
+  }
+});
+
+test("account switch invalidation bypasses a hung stale publication", async () => {
+  const f = catalogFixture();
+  f.connect();
+  await f.catalog.refresh();
+  const staleReloadStarted = deferred();
+  const releaseStaleReload = deferred();
+  const clearReloadStarted = deferred();
+  let publicationAttempts = 0;
+  f.reload(async () => {
+    if (++publicationAttempts === 1) {
+      staleReloadStarted.resolve();
+      await releaseStaleReload.promise;
+    } else if (publicationAttempts === 2) {
+      clearReloadStarted.resolve();
+    }
+  });
+  f.respond(async () => Response.json({ data: [{ id: "candidate", ...metadata }] }));
+  let firstSettled = false;
+  const first = f.catalog.refresh().then(() => { firstSettled = true; });
+  const refreshes = [first];
+  void first.catch(() => {});
+  let secondSettled = false;
+  try {
+    await waitFor(staleReloadStarted.promise, "stale reload starts");
+    f.connect("two");
+    f.respond(async () => Response.json({ data: [{ id: "new-account", ...metadata }] }));
+    const second = f.catalog.refresh().then(() => { secondSettled = true; });
+    refreshes.push(second);
+    void second.catch(() => {});
+    await waitFor(clearReloadStarted.promise, "clear reload starts");
+    expect(f.catalog.snapshot).toEqual({ models: [] });
+    await flushUntil(() => secondSettled, "new account refresh settles while stale reload remains hung");
+    await flushUntil(() => firstSettled, "superseded caller follows the new generation while stale reload remains hung");
+    expect(f.catalog.snapshot.sourceConnection).toMatchObject({ id: "two" });
+    releaseStaleReload.resolve();
+    await waitFor(Promise.all([first, second]), "overlapping refreshes settle");
+    expect(f.catalog.snapshot.sourceConnection).toMatchObject({ id: "two" });
+  } finally {
+    releaseStaleReload.resolve();
+    await waitFor(Promise.allSettled(refreshes), "overlapping refreshes settle during cleanup");
+    f.catalog.close();
+  }
+});
+
+test("close during rollback suppresses a late unavailable diagnostic", async () => {
+  const f = catalogFixture();
+  f.connect();
+  await f.catalog.refresh();
+  let release!: () => void;
+  let rollbackStarted = false;
+  let publicationAttempts = 0;
+  f.reload(async () => {
+    if (++publicationAttempts === 1) throw new Error("SECRET candidate reload failure");
+    rollbackStarted = true;
+    await new Promise<void>(resolve => { release = resolve; });
+  });
+  f.respond(async () => Response.json({ data: [{ id: "candidate", ...metadata }] }));
+  const refresh = f.catalog.refresh();
+  try {
+    await flushUntil(() => rollbackStarted, "rollback reload starts");
+    f.catalog.close();
+    release();
+    await waitFor(refresh, "refresh settles");
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(f.messages.join()).not.toContain("Model catalog unavailable");
+  } finally {
+    release?.();
+    await waitFor(refresh, "refresh settles");
+  }
 });
 
 test("follow-up refresh after a timed-out attempt starts a new attempt", async () => {
@@ -253,11 +791,11 @@ test("follow-up refresh after a timed-out attempt starts a new attempt", async (
   let release!: () => void;
   f.respond(async () => { await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "stale", ...metadata }] }); });
   const stalled = f.catalog.refresh();
-  while (!release) await Promise.resolve();
+  await flushUntil(() => Boolean(release), "gated operation starts");
   clock.fire();
   expect(f.messages.join()).toContain("timed out");
   release();
-  await stalled;
+  await waitFor(stalled, "stalled refresh settles");
   expect(f.catalog.snapshot.models).toEqual([]);
   f.respond(async () => Response.json({ data: [{ id: "fresh", ...metadata }] }));
   await f.catalog.refresh();
@@ -288,16 +826,16 @@ test("superseding refresh clears the previous attempt's deadline timer", async (
   const releases: Array<() => void> = [];
   f.respond(async () => { await new Promise<void>(resolve => releases.push(resolve)); return Response.json({ data: [{ id: "m", ...metadata }] }); });
   const initial = f.catalog.refresh();
-  while (releases.length < 1) await Promise.resolve();
+  await flushUntil(() => releases.length >= 1, "first discovery starts");
   const replacement = f.catalog.refresh();
-  while (releases.length < 2) await Promise.resolve();
+  await flushUntil(() => releases.length >= 2, "replacement discovery starts");
   expect(clock.pending()).toBe(1);
   expect(clock.clearedCount()).toBe(1);
   clock.fire();
   expect(f.messages.join()).toContain("timed out");
   releases[0]!();
   releases[1]!();
-  await Promise.all([initial, replacement]);
+  await waitFor(Promise.all([initial, replacement]), "superseding refreshes settle");
   expect(f.catalog.snapshot.models).toEqual([]);
 });
 
@@ -308,13 +846,13 @@ test("close during a pending attempt clears the deadline timer and reports no ti
   let release!: () => void;
   f.respond(async () => { await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "m", ...metadata }] }); });
   const refresh = f.catalog.refresh();
-  while (!release) await Promise.resolve();
+  await flushUntil(() => Boolean(release), "gated operation starts");
   f.catalog.close();
   expect(clock.pending()).toBe(0);
   expect(clock.clearedCount()).toBe(1);
   expect(clock.fire()).toBe(false);
   release();
-  await refresh;
+  await waitFor(refresh, "refresh settles");
   expect(f.messages.join()).not.toContain("timed out");
   expect(f.catalog.snapshot).toEqual({ models: [] });
 });
@@ -449,10 +987,10 @@ test("timed-out attempts do not duplicate the pending-models diagnostic", async 
   let release!: () => void;
   f.respond(async () => { await new Promise<void>(resolve => { release = resolve; }); return Response.json({ data: [{ id: "stale", ...metadata }] }); });
   const stalled = f.catalog.refresh();
-  while (!release) await Promise.resolve();
+  await flushUntil(() => Boolean(release), "gated operation starts");
   clock.fire();
   release();
-  await stalled;
+  await waitFor(stalled, "stalled refresh settles");
   expect(f.messages.join()).toContain("timed out");
   expect(f.messages.filter(message => message === pendingDiscovery)).toHaveLength(1);
 });
