@@ -6,6 +6,25 @@ import { StdioBridge } from "../src/bridge.js";
 import { ControlledHTTP } from "./preload.js";
 import type { LanguageModelV3 } from "@ai-sdk/provider";
 
+async function flushUntil(predicate: () => boolean, label: string, attempts = 1_000): Promise<void> {
+  for (let i = 0; i < attempts && !predicate(); i++) await Promise.resolve();
+  expect(predicate(), label).toBe(true);
+}
+
+async function waitFor<T>(promise: Promise<T>, label: string, attempts = 1_000): Promise<T> {
+  let settled = false;
+  let outcome: { ok: true; value: T } | { ok: false; error: unknown } | undefined;
+  void promise.then(
+    value => { settled = true; outcome = { ok: true, value }; },
+    error => { settled = true; outcome = { ok: false, error }; },
+  );
+  for (let i = 0; i < attempts && !settled; i++) await Promise.resolve();
+  expect(settled, label).toBe(true);
+  if (!outcome) throw new Error(label);
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
+}
+
 test.each(["oidc", "existing-vibe"])("integration appears as Mistral-Vibe while retaining IDs and %s authentication", async authSource => {
   const f = fixture();
   Object.assign(f.ctx.options, { authSource });
@@ -54,7 +73,8 @@ function fixture(options: Plugin.Context["options"] = { audience: "https://infer
     provider: { reload: async () => { if (!lazyProvider) editorCallback?.(providerEditor as ProviderEditor); }, transform: async (edit: (editor: ProviderEditor) => void) => { editorCallback = edit; if (!lazyProvider) edit(providerEditor as ProviderEditor); return { dispose: async () => { disposed.push("provider"); } }; } },
     integration: { connection: { active: async () => active }, transform: async (edit: (editor: IntegrationEditor) => void) => { edit(integrationEditor as IntegrationEditor); return { dispose: async () => { disposed.push("integration"); } }; } },
   } as unknown as RegistrationContext;
-  return { ctx, providers, methods, disposed, hooks, hostModels, integrations, readProvider: () => editorCallback?.(providerEditor as ProviderEditor), connect: (event = "integration.updated") => { active = { type: "credential", id: "connection-one", label: "Vibe", method: "key" }; emit(event); }, disconnect: (event = "integration.updated") => { active = undefined; emit("credential.switched"); } };
+  const connectAs = (id: string, event = "integration.updated") => { active = { type: "credential", id, label: "Vibe", method: "key" }; emit(event); };
+  return { ctx, providers, methods, disposed, hooks, hostModels, integrations, readProvider: () => editorCallback?.(providerEditor as ProviderEditor), connect: (event = "integration.updated") => connectAs("connection-one", event), connectAs, disconnect: (event = "integration.updated") => { active = undefined; emit("credential.switched"); } };
 }
 
 test("distinct production V2 provider registers only browser command, preserves argv", async () => {
@@ -82,8 +102,8 @@ test.each(["bridge", "bridge-vibe"])("existing-vibe selects native helper from %
   try {
     f.connect("initial");
     cleanup = await setupVibe(f.ctx);
-    // The helper status round-trip now completes after setup resolves: the
-    // first catalog refresh runs concurrently with registration (req 1.1).
+    // The active connection makes setup await the initial helper status
+    // round-trip before the host can resolve a model from this provider.
     for (let i = 0; i < 100 && commands.length < 1; i++) await Promise.resolve();
     expect(commands).toEqual([{ executable: configured.executable, args: [...configured.args.slice(0, -1), "bridge-vibe"] }]);
     expect(f.methods).toEqual([{ integrationID: "vibe-oidc", method: { id: "vibe-browser", type: "command", label: "Use existing Vibe login", command: [configured.executable, ...configured.args.slice(0, -1), "login-vibe"] } }]);
@@ -173,7 +193,7 @@ test("registration failure rolls back earlier provider and sanitizes host errors
   expect(f.disposed).toEqual(["provider"]);
 });
 
-test("setup does not wait for credential event discovery that supersedes its initial request", async () => {
+test("setup waits for the latest credential-triggered catalog refresh before resolving", async () => {
   const f = fixture();
   f.connect("initial");
   Object.assign(f.ctx.options, { modelMetadata: { available: { name: "Synthetic", capabilities: { tools: false, input: ["text"], output: ["text"] }, limit: { context: 2048, output: 256 }, time: { released: 1 }, status: "active", cost: [{ input: 1, output: 2, cache: { read: 0, write: 0 } }] } } });
@@ -184,23 +204,99 @@ test("setup does not wait for credential event discovery that supersedes its ini
   let settled = false;
   const setup = setupVibe(f.ctx).then(cleanup => { settled = true; return cleanup; });
   try {
-    while (releases.length < 1) await Promise.resolve();
+    await flushUntil(() => releases.length >= 1, "initial discovery starts");
     f.connect("credential.updated");
-    while (releases.length < 2) await Promise.resolve();
+    await flushUntil(() => releases.length >= 2, "replacement discovery starts");
     releases[0]!();
     for (let i = 0; i < 30; i++) await Promise.resolve();
-    // Registration no longer rides the discovery chain: setup settled while the
-    // superseding credential discovery is still gated (req 1.1).
-    expect(settled).toBe(true);
+    // The stale attempt cannot settle setup while the replacement catalog
+    // refresh is still gated; model selection must wait for the latest one.
+    expect(settled).toBe(false);
     releases[1]!();
-    const cleanup = await setup;
-    for (let i = 0; i < 100 && f.providers.length < 2; i++) await Promise.resolve();
+    const cleanup = await waitFor(setup, "setup settles after replacement discovery");
+    await flushUntil(() => f.providers.length >= 2, "replacement catalog publishes");
     expect(f.providers.at(-1)).toMatchObject({ models: [{ id: "available" }], sourceConnection: { id: "connection-one" } });
-    await cleanup();
+    await waitFor(cleanup(), "cleanup settles");
   } finally {
     for (const release of releases) release();
-    await (await setup)();
+    const cleanup = await waitFor(setup, "setup settles during cleanup");
+    await waitFor(cleanup(), "cleanup settles after setup");
     request.mockRestore(); transport.mockRestore();
+  }
+});
+
+test("hung catalog publication does not block later credential events", async () => {
+  const f = fixture();
+  const base = "https://inference.example.test/v1/models";
+  const metadata = (id: string) => ({ ...Model.Info.default(Provider.ID.make("mistral"), Model.ID.make(id)), name: id, capabilities: { tools: false, input: ["text"], output: ["text"] }, limit: { context: 2048, output: 256 }, time: { released: 1 }, status: "active" as const, cost: [{ input: 0 as Model.Cost["input"], output: 0 as Model.Cost["output"], cache: { read: 0 as Model.Cost["cache"]["read"], write: 0 as Model.Cost["cache"]["write"] } }] });
+  f.hostModels.set("available", metadata("available"));
+  f.hostModels.set("recovered", metadata("recovered"));
+  const http = new ControlledHTTP();
+  http.queue("GET", base, Response.json({ data: [{ id: "available" }] }));
+  http.queue("GET", base, Response.json({ data: [{ id: "recovered" }] }));
+  const request = spyOn(StdioBridge.prototype, "request").mockImplementation((async (method: string) => method === "status" ? { signed_in: true, config_match: true } : { target: base, revision: "synthetic", expires_at: Date.now() / 1000 + 60, metadata: { call_source: "vibe_code" }, headers: { authorization: "Bearer synthetic" } }) as StdioBridge["request"]);
+  const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(http.fetch, { preconnect: () => {} }));
+  const originalReload = f.ctx.provider.reload;
+  let reloadAttempts = 0;
+  let releaseFirst!: () => void;
+  let firstReloadStarted = false;
+  Object.assign(f.ctx.provider, { reload: async () => {
+    if (++reloadAttempts === 1) {
+      firstReloadStarted = true;
+      await new Promise<void>(resolve => { releaseFirst = resolve; });
+    }
+    await originalReload();
+  } });
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    cleanup = await waitFor(setupVibe(f.ctx), "setup settles before credential events");
+    f.connectAs("one", "credential.updated");
+    await flushUntil(() => firstReloadStarted, "first account publication starts");
+    f.connectAs("two", "credential.updated");
+    await flushUntil(() => http.requests.length >= 2 && f.providers.length >= 3, "later credential event publishes while first reload is hung");
+    expect(f.providers.at(-1)).toMatchObject({ models: [{ id: "recovered" }], sourceConnection: { id: "two" } });
+    expect(http.requests).toHaveLength(2);
+  } finally {
+    releaseFirst?.();
+    if (cleanup) await waitFor(cleanup(), "cleanup settles after hung publication");
+    request.mockRestore(); transport.mockRestore();
+  }
+});
+
+test("catalog refresh failure does not stop later credential events", async () => {
+  const f = fixture();
+  const base = "https://inference.example.test/v1/models";
+  const metadata = (id: string) => ({ ...Model.Info.default(Provider.ID.make("mistral"), Model.ID.make(id)), name: id, capabilities: { tools: false, input: ["text"], output: ["text"] }, limit: { context: 2048, output: 256 }, time: { released: 1 }, status: "active" as const, cost: [{ input: 0 as Model.Cost["input"], output: 0 as Model.Cost["output"], cache: { read: 0 as Model.Cost["cache"]["read"], write: 0 as Model.Cost["cache"]["write"] } }] });
+  f.hostModels.set("available", metadata("available"));
+  f.hostModels.set("recovered", metadata("recovered"));
+  const http = new ControlledHTTP();
+  http.queue("GET", base, Response.json({ data: [{ id: "available" }] }));
+  http.queue("GET", base, Response.json({ data: [{ id: "recovered" }] }));
+  const request = spyOn(StdioBridge.prototype, "request").mockImplementation((async (method: string) => method === "status" ? { signed_in: true, config_match: true } : { target: base, revision: "synthetic", expires_at: Date.now() / 1000 + 60, metadata: { call_source: "vibe_code" }, headers: { authorization: "Bearer synthetic" } }) as StdioBridge["request"]);
+  const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(http.fetch, { preconnect: () => {} }));
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const originalReload = f.ctx.provider.reload;
+  const candidateError = new Error("candidate reload failed");
+  const rollbackError = new Error("rollback reload failed");
+  let reloadAttempts = 0;
+  Object.assign(f.ctx.provider, { reload: async () => {
+    if (++reloadAttempts === 1) throw candidateError;
+    if (reloadAttempts === 2) throw rollbackError;
+    await originalReload();
+  } });
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    cleanup = await setupVibe(f.ctx);
+    f.connectAs("one", "credential.updated");
+    await flushUntil(() => reloadAttempts >= 2, "first credential refresh rejects");
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    f.connectAs("two", "credential.updated");
+    await flushUntil(() => http.requests.length >= 2 && f.providers.length >= 2, "later credential event publishes recovered catalog");
+    expect(f.providers.at(-1)).toMatchObject({ models: [{ id: "recovered" }], sourceConnection: { id: "two" } });
+    expect(http.requests).toHaveLength(2);
+  } finally {
+    await cleanup?.();
+    request.mockRestore(); transport.mockRestore(); warn.mockRestore();
   }
 });
 
@@ -218,8 +314,8 @@ test.each(["integration.updated", "credential.updated", "credential.switched", "
     cleanup = await setupVibe(f.ctx);
     if (lazy) {
       expect(f.providers).toEqual([]);
-      // The first discovery now runs after setup resolves: let the background
-      // refresh fetch and publish before the transform materializes it.
+      // Setup awaited discovery for the active connection; the lazy host
+      // transform materializes the published inventory on its first read.
       for (let i = 0; i < 100 && http.requests.length < 1; i++) await Promise.resolve();
       for (let i = 0; i < 30; i++) await Promise.resolve();
       f.readProvider();

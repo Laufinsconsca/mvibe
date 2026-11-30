@@ -11,6 +11,18 @@ import type { RegistrationContext } from "../src/index.js";
 import { BridgeError, StdioBridge } from "../src/bridge.js";
 import fixture from "./synthetic-plugin.js";
 
+async function within<T>(promise: Promise<T>, label: string, timeoutMs = 1_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(label)), timeoutMs); });
+  try { return await Promise.race([promise, timeout]); }
+  finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
+async function flushUntil(predicate: () => boolean, label: string, attempts = 1_000): Promise<void> {
+  for (let i = 0; i < attempts && !predicate(); i++) await Promise.resolve();
+  expect(predicate(), label).toBe(true);
+}
+
 test("adapter model uses the V3 contract required by the V2 host", () => {
   const model = createOpenAICompatible({ name: "setup", baseURL: "http://127.0.0.1:1" }).chatModel("synthetic");
   expect(model.specificationVersion).toBe("v3");
@@ -71,50 +83,115 @@ function registrationFixture(options: Plugin.Context["options"] = { audience: "h
   return { ctx, providers, methods, disposed, hooks, hostModels, integrations, readProvider: () => editorCallback?.(providerEditor as ProviderEditor), connect: (event = "integration.updated") => { active = { type: "credential", id: "connection-one", label: "Vibe", method: "key" }; emit(event); }, disconnect: (event = "integration.updated") => { active = undefined; emit("credential.switched"); } };
 }
 
-test("setup resolves while the first model-catalog refresh is gated at the helper boundary", async () => {
+test("setup stays bounded when initial catalog publication never settles", async () => {
+  const f = registrationFixture({ audience: "https://inference.example.test", helperCommand: { executable: "uv", args: ["run", "--offline", "--no-sync", "--project", "C:/installed runtime", "-m", "mvibe_auth", "bridge"] }, initialRefreshTimeoutMs: 25 });
+  f.connect("initial");
+  const base = "https://inference.example.test/v1/models";
+  const metadata = {
+    name: "Synthetic",
+    capabilities: { tools: false, input: ["text"], output: ["text"] },
+    limit: { context: 8192, output: 1024 },
+    time: { released: 1 },
+    status: "active",
+    cost: [{ input: 1, output: 2, cache: { read: 0, write: 0 } }],
+  };
+  const request = spyOn(StdioBridge.prototype, "request").mockImplementation((async (method: string) => method === "status" ? { signed_in: true, config_match: true } : { target: base, revision: "synthetic", expires_at: Date.now() / 1000 + 60, metadata: { call_source: "vibe_code" }, headers: { authorization: "Bearer synthetic" } }) as StdioBridge["request"]);
+  const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ data: [{ id: "available", ...metadata }] }), { preconnect: () => {} }));
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  let reloadStarted = false;
+  let releaseReload!: () => void;
+  const reloadGate = new Promise<void>(resolve => { releaseReload = resolve; });
+  Object.assign(f.ctx.provider, { reload: async () => { reloadStarted = true; await reloadGate; } });
+  const setup = setupVibe(f.ctx);
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    cleanup = await within(setup, "setup must outlive a hung initial publication");
+    await flushUntil(() => reloadStarted, "initial publication starts");
+    expect(f.providers).toMatchObject([{ info: { id: "vibe-oidc", name: "Mistral-Vibe" } }]);
+    expect(warn.mock.calls.map(call => String(call[0])).join()).toContain("initial model catalog refresh timed out");
+    await within(cleanup(), "cleanup settles after hung initial publication");
+  } finally {
+    releaseReload();
+    const finalCleanup = await within(setup, "setup settles after releasing publication");
+    await within(finalCleanup(), "cleanup settles after releasing publication");
+    request.mockRestore(); transport.mockRestore(); warn.mockRestore();
+  }
+});
+
+test("setup waits for an active connection's initial catalog before model selection", async () => {
   const f = registrationFixture();
+  f.connect("initial");
+  const base = "https://inference.example.test/v1/models";
+  const metadata = {
+    name: "Synthetic",
+    capabilities: { tools: false, input: ["text"], output: ["text"] },
+    limit: { context: 8192, output: 1024 },
+    time: { released: 1 },
+    status: "active",
+    cost: [{ input: 1, output: 2, cache: { read: 0, write: 0 } }],
+  };
+  let release!: () => void;
+  let statusStarted = false;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const request = spyOn(StdioBridge.prototype, "request").mockImplementation((async (method: string) => {
+    if (method === "status") {
+      statusStarted = true;
+      await gate;
+      return { signed_in: true, config_match: true };
+    }
+    return { target: base, revision: "synthetic", expires_at: Date.now() / 1000 + 60, metadata: { call_source: "vibe_code" }, headers: { authorization: "Bearer synthetic" } };
+  }) as StdioBridge["request"]);
+  const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ data: [{ id: "available", ...metadata }] }), { preconnect: () => {} }));
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  let settled = false;
+  const setup = setupVibe(f.ctx).then(cleanup => { settled = true; return cleanup; });
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    for (let i = 0; i < 100 && !statusStarted; i++) await Promise.resolve();
+    expect(statusStarted).toBe(true);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(f.providers).toMatchObject([{ info: { id: "vibe-oidc" }, models: [] }]);
+    release();
+    cleanup = await within(setup, "setup settles after initial discovery");
+    expect(f.providers.at(-1)).toMatchObject({ info: { id: "vibe-oidc" }, models: [{ id: "available" }] });
+    await within(cleanup(), "cleanup settles after initial discovery");
+  } finally {
+    release();
+    const finalCleanup = await within(setup, "setup settles during cleanup");
+    await within(finalCleanup(), "cleanup remains idempotent");
+    request.mockRestore();
+    transport.mockRestore();
+    warn.mockRestore();
+  }
+});
+
+test("setup timeout leaves the first model-catalog refresh running in the background", async () => {
+  const f = registrationFixture({ audience: "https://inference.example.test", helperCommand: { executable: "uv", args: ["run", "--offline", "--no-sync", "--project", "C:/installed runtime", "-m", "mvibe_auth", "bridge"] }, initialRefreshTimeoutMs: 25 });
   f.connect("initial");
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const helperRequests: string[] = [];
-  // The helper process is reached only through bridge.request, so this spy is
-  // the spawn boundary: any registration-path spawn attempt is recorded here
-  // (and the offline test preload blocks real process creation outright).
   const request = spyOn(StdioBridge.prototype, "request").mockImplementation(((method: string) => {
     helperRequests.push(method);
     return gate.then(() => ({ signed_in: false, config_match: true }));
   }) as StdioBridge["request"]);
   const warn = spyOn(console, "warn").mockImplementation(() => {});
-  let bounded!: ReturnType<typeof setTimeout>;
-  const unresolved = new Promise<"unresolved">(resolve => { bounded = setTimeout(() => resolve("unresolved"), 500); });
-  let helperRequestsAtSetup: string[] | undefined;
-  const setup = setupVibe(f.ctx).then(cleanup => { helperRequestsAtSetup = [...helperRequests]; return cleanup; });
   let cleanup: (() => Promise<void>) | undefined;
   try {
-    const outcome = await Promise.race([setup.then(() => "resolved" as const), unresolved]);
-    expect(outcome).toBe("resolved");
-    // No helper round-trip — therefore no helper process — before setup returned.
-    expect(helperRequestsAtSetup).toEqual([]);
-    // Registration completed with the pending empty catalog (1.3 pre-publish state).
+    cleanup = await within(setupVibe(f.ctx), "setup settles after initial refresh budget");
+    expect(helperRequests).toEqual(["status"]);
     expect(f.providers).toMatchObject([{ info: { id: "vibe-oidc", name: "Mistral-Vibe" }, models: [] }]);
     expect(warn.mock.calls.some(call => String(call[0]).includes("Model discovery pending"))).toBe(true);
-    // Setup has already resolved while the started first refresh stays parked
-    // on the gated helper status round-trip.
-    for (let i = 0; i < 100 && helperRequests.length < 1; i++) await Promise.resolve();
-    expect(helperRequests).toEqual(["status"]);
+    expect(warn.mock.calls.some(call => String(call[0]).includes("initial model catalog refresh timed out"))).toBe(true);
     release();
-    for (let i = 0; i < 100 && !warn.mock.calls.some(call => String(call[0]).includes("connect using Vibe OIDC")); i++) await Promise.resolve();
-    // Degraded mode (4.1): the auth diagnostic is reported by the catalog and
-    // the provider stays registered; setup itself never waited nor failed.
+    await flushUntil(() => warn.mock.calls.some(call => String(call[0]).includes("connect using Vibe OIDC")), "background refresh reports signed-out state");
     expect(f.providers).toMatchObject([{ info: { id: "vibe-oidc", name: "Mistral-Vibe" } }]);
-    cleanup = await setup;
-    await cleanup();
-    await cleanup();
+    await within(cleanup(), "cleanup settles after background refresh");
+    await within(cleanup(), "cleanup remains idempotent");
     expect(f.disposed).toEqual(["aisdk", "integration", "provider"]);
   } finally {
-    clearTimeout(bounded);
     release();
-    await setup.then(done => done(), () => {});
     request.mockRestore();
     warn.mockRestore();
   }
@@ -126,23 +203,28 @@ test("unexpected first-refresh rejection is reported without abandoning registra
   const base = "https://inference.example.test/v1/models";
   const request = spyOn(StdioBridge.prototype, "request").mockImplementation((async (method: string) => method === "status" ? { signed_in: true, config_match: true } : { target: base, revision: "synthetic", expires_at: Date.now() / 1000 + 60, metadata: { call_source: "vibe_code" }, headers: { authorization: "Bearer synthetic" } }) as StdioBridge["request"]);
   const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ data: [{ id: "available" }] }), { preconnect: () => {} }));
-  // A host-side reload failure escapes the catalog's own reporting contract —
-  // exactly the unexpected refresh-loop rejection the defensive catch reports.
-  Object.assign(f.ctx.provider, { reload: async () => { throw new Error("SECRET reload failure"); } });
+  // Candidate publication and its rollback reload both fail, so the unexpected
+  // refresh-loop rejection reaches setup's defensive catch.
+  const candidateError = new Error("candidate reload failed");
+  const rollbackError = new Error("rollback reload failed");
+  let reloadAttempts = 0;
+  Object.assign(f.ctx.provider, { reload: async () => { throw ++reloadAttempts === 1 ? candidateError : rollbackError; } });
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   const reported = () => warn.mock.calls.some(call => String(call[0]).includes("refresh failed unexpectedly"));
   let cleanup: (() => Promise<void>) | undefined;
   try {
-    cleanup = await setupVibe(f.ctx);
+    cleanup = await within(setupVibe(f.ctx), "setup settles after refresh rejection");
     expect(f.providers).toMatchObject([{ info: { id: "vibe-oidc", name: "Mistral-Vibe" }, models: [] }]);
     for (let i = 0; i < 200 && !reported(); i++) await Promise.resolve();
     expect(reported()).toBe(true);
-    expect(warn.mock.calls.map(call => String(call[0])).join()).not.toContain("SECRET");
+    expect(reloadAttempts).toBe(2);
+    expect(warn.mock.calls.map(call => String(call[0])).join()).not.toContain("candidate reload failed");
+    expect(warn.mock.calls.map(call => String(call[0])).join()).not.toContain("rollback reload failed");
     // The provider stays registered and teardown stays clean (4.1).
     expect(f.providers).toHaveLength(1);
-    await cleanup();
+    await within(cleanup(), "cleanup settles after refresh rejection");
     expect(f.disposed).toEqual(["aisdk", "integration", "provider"]);
-  } finally { await cleanup?.(); request.mockRestore(); transport.mockRestore(); warn.mockRestore(); }
+  } finally { if (cleanup) await within(cleanup(), "cleanup remains idempotent after refresh rejection"); request.mockRestore(); transport.mockRestore(); warn.mockRestore(); }
 });
 
 /** Captures the rejection of a setup promise that must fail (fail-fast if it resolves). */
@@ -251,6 +333,16 @@ async function sdkFetchOf(f: ReturnType<typeof registrationFixture>): Promise<{ 
   return { fetch: event.options.fetch as typeof globalThis.fetch, maxRetries: event.options.maxRetries };
 }
 
+test.each([null, 0, -1, 1.5, 30_001, "5000"])("an invalid initialRefreshTimeoutMs fails setup before registration: %j", async value => {
+  const f = gatedSetup(undefined, { initialRefreshTimeoutMs: value });
+  const error = await rejectionOf(setupVibe(f.ctx));
+  expect(error).toBeInstanceOf(BridgeError);
+  expect((error as BridgeError).code).toBe("setup");
+  expect((error as BridgeError).message).toContain("initialRefreshTimeoutMs");
+  expect(f.hooks).toEqual([]);
+  expect(f.providers).toEqual([]);
+});
+
 test("an invalid rateLimit option fails setup naming the field before any registration phase", async () => {
   const f = gatedSetup({ requestsPerSecond: "fast" });
   const error = await rejectionOf(setupVibe(f.ctx));
@@ -270,7 +362,7 @@ test("a configured rateLimit builds one gate that the SDK fetch runs through, wi
   const boundaries = fakeBoundaries(async request => { sent.push(request); await held; return new Response("{}", { status: 200, headers: { "content-type": "application/json" } }); });
   let cleanup: (() => Promise<void>) | undefined;
   try {
-    cleanup = await setupVibe(f.ctx);
+    cleanup = await within(setupVibe(f.ctx), "setup settles for rate-limit scenario");
     // Discovery shares the gate; let it finish so the single queue slot is free.
     await boundaries.discovered();
     const sdk = await sdkFetchOf(f);
@@ -290,7 +382,7 @@ test("a configured rateLimit builds one gate that the SDK fetch runs through, wi
   } finally {
     release();
     boundaries.restore();
-    await cleanup?.();
+    if (cleanup) await within(cleanup(), "cleanup settles for rate-limit scenario");
   }
 });
 
@@ -302,7 +394,7 @@ test("hold warnings reach the host log only when diagnostics are enabled", async
     const error = spyOn(console, "error").mockImplementation(() => {});
     let cleanup: (() => Promise<void>) | undefined;
     try {
-      cleanup = await setupVibe(f.ctx);
+      cleanup = await within(setupVibe(f.ctx), "setup settles for diagnostics scenario");
       await boundaries.discovered();
       const sdk = await sdkFetchOf(f);
       const response = await sdk.fetch(chatURL, chatInit);
@@ -313,7 +405,7 @@ test("hold warnings reach the host log only when diagnostics are enabled", async
     } finally {
       error.mockRestore();
       boundaries.restore();
-      await cleanup?.();
+      if (cleanup) await within(cleanup(), "cleanup settles for diagnostics scenario");
     }
   }
 });

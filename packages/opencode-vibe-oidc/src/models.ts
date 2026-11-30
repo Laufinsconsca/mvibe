@@ -148,68 +148,172 @@ export function createModelCatalog(input: {
   input.report("Model discovery pending; provider registered with an empty model list until the first successful discovery.");
   let inventory: Inventory | undefined;
   let sourceConnection: ConnectionInfo | undefined;
+  // The host-visible candidate is assigned before reload so a synchronous
+  // transform can observe it. Keep a separate last-successfully-published
+  // snapshot for rollback; a candidate whose reload is still pending must never
+  // become the fallback for a newer failed publication.
+  let committedInventory: Inventory | undefined;
+  let committedConnection: ConnectionInfo | undefined;
   const metadata = () => typeof input.metadata === "function" ? (input.metadata as () => unknown)() : input.metadata;
-  const clear = () => { inventory = undefined; sourceConnection = undefined; };
+  let stateVersion = 0;
+  const setState = (nextInventory: Inventory | undefined, nextConnection: ConnectionInfo | undefined) => {
+    inventory = nextInventory;
+    sourceConnection = nextConnection;
+    stateVersion++;
+  };
+  const clear = () => {
+    setState(undefined, undefined);
+    // Clear is an account boundary: fail closed immediately, even if the host
+    // reload fails or an older publication settles later.
+    committedInventory = undefined;
+    committedConnection = undefined;
+  };
   let generation = 0, closed = false;
-  let controller: AbortController | undefined;
+  // One close-only signal is shared by every discovery generation. Supersede
+  // and deadline detach stale work without cancelling it; close aborts this
+  // signal so all already-dispatched fetches stop together.
+  const lifetime = new AbortController();
+  let supersede: (() => void) | undefined;
   let pending: Promise<void> = Promise.resolve();
   const io: CatalogTimer = input.timer ?? { timer: setTimeout, clearTimer: clearTimeout };
   const deadlineMs = input.deadlineMs ?? 30_000;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const clearDeadline = () => { if (deadline !== undefined) { io.clearTimer(deadline); deadline = undefined; } };
   const key = (connection: ConnectionInfo | undefined) => connection?.type === "credential" ? "credential:" + connection.id : connection ? "env:" + connection.name : undefined;
-  const invalidate = async () => {
-    const hadCatalog = sourceConnection !== undefined;
-    clear();
-    if (hadCatalog) await input.reload();
+  type CatalogUpdate =
+    | { kind: "clear"; diagnostic?: string }
+    | { kind: "replace"; inventory: Inventory; connection: ConnectionInfo; diagnostics: string[] };
+  const publish = async (turn: number, update: CatalogUpdate): Promise<void> => {
+    if (closed || turn !== generation) return;
+    const hadCatalog = inventory !== undefined || sourceConnection !== undefined;
+    if (update.kind === "clear") {
+      clear();
+      if (update.diagnostic) input.report(update.diagnostic);
+    } else {
+      setState(update.inventory, update.connection);
+      for (const message of update.diagnostics) input.report(message);
+    }
+    const appliedVersion = stateVersion;
+    if (update.kind === "clear" && !hadCatalog) return;
+    try {
+      await input.reload();
+      if (!closed && stateVersion === appliedVersion && update.kind === "replace") {
+        committedInventory = update.inventory;
+        committedConnection = update.connection;
+      }
+    } catch (error) {
+      if (closed) return;
+      // A newer publication owns the current state. Never restore an older
+      // candidate or account over it. If this is still the latest state,
+      // replace failures roll back to the last successfully published catalog;
+      // clear failures retry the empty catalog and never resurrect an account.
+      if (stateVersion === appliedVersion) {
+        if (update.kind === "replace") setState(committedInventory, committedConnection);
+        try {
+          await input.reload();
+        } catch {
+          throw error;
+        }
+      }
+      if (!closed && turn === generation) input.report("Model catalog unavailable; verify the installed uv-managed helper, compatible OpenCode V2/bridge versions and Vibe OIDC connection, then retry.");
+    }
   };
   async function run() {
       if (closed) return;
       const turn = ++generation;
       clearDeadline();
-      controller?.abort(); const current = controller = new AbortController();
+      // Supersede detaches this generation from its callers, but must not abort
+      // the shared close-only signal: StdioBridge treats abort as session-fatal
+      // and would reject unrelated inference sharing the helper. Only close()
+      // aborts that signal; stale discovery results are discarded by the
+      // generation checks below.
+      supersede?.();
+      const current = lifetime.signal;
+      let resolveSuperseded!: () => void;
+      const superseded = new Promise<undefined>(resolve => { resolveSuperseded = () => resolve(undefined); });
+      supersede = resolveSuperseded;
+      let resolveClosed!: () => void;
+      const closedRun = new Promise<undefined>(resolve => { resolveClosed = () => resolve(undefined); });
+      const onClose = () => resolveClosed();
+      lifetime.signal.addEventListener("abort", onClose, { once: true });
       let armed: ReturnType<typeof setTimeout> | undefined;
-      if (deadlineMs > 0) {
+      let expire: (() => void) | undefined;
+      const expired = new Promise<undefined>(resolve => { expire = () => resolve(undefined); });
+      const clearOwnDeadline = () => { if (armed !== undefined && deadline === armed) clearDeadline(); };
+      const armDeadline = () => {
+        clearOwnDeadline();
+        if (deadlineMs <= 0) { armed = undefined; return; }
         armed = io.timer(() => {
           if (closed || turn !== generation) return;
-          // Deadline by detachment, not abort: aborting would retire the shared
-          // helper session and fail unrelated in-flight requests. The attempt is
-          // abandoned instead — its generation goes stale so the late result is
-          // discarded by the checks below; only close() ever aborts.
+          // Deadline covers discovery only. Publication mutates state immediately
+          // and uses stateVersion to reject stale rollback; a superseded run stops
+          // waiting without aborting the shared helper session. The stale
+          // generation discards any late discovery result.
           generation++;
           deadline = undefined;
+          expire?.();
           input.report(`Model discovery timed out after ${deadlineMs / 1000}s; kept the last known model list.`);
         }, deadlineMs);
         deadline = armed;
-      }
+      };
+      armDeadline();
       try {
-        const connection = await input.active();
-        if (turn !== generation || closed) return;
-        // A same-account update must not remove models that are currently
-        // being resolved. Different/disconnected accounts invalidate at once.
-        if (key(connection) !== key(sourceConnection)) await invalidate();
-        if (!connection || turn !== generation || closed) return;
-        const status = await input.bridge.request("status", {}, current.signal);
-        if (!status.config_match || !status.signed_in) {
-          if (turn === generation && !closed) {
-            await invalidate();
-            input.report("Model discovery requires current Vibe OIDC sign-in matching the configured audience; connect using Vibe OIDC.");
+        let connection: ConnectionInfo | undefined;
+        let initialDiagnostic: string | undefined;
+        try {
+          connection = await Promise.race([input.active(), expired, closedRun, superseded]);
+        } catch {
+          if (turn === generation && !closed) initialDiagnostic = "Model catalog unavailable; verify the installed uv-managed helper, compatible OpenCode V2/bridge versions and Vibe OIDC connection, then retry.";
+        }
+        if (closed || turn !== generation) return;
+        if (!connection) {
+          clearOwnDeadline();
+          if (inventory !== undefined || sourceConnection !== undefined) {
+            await Promise.race([publish(turn, { kind: "clear", ...(initialDiagnostic ? { diagnostic: initialDiagnostic } : {}) }), closedRun, superseded]);
+          } else if (initialDiagnostic) {
+            input.report(initialDiagnostic);
           }
           return;
         }
-        const result = await discoverInventory(input.fetch, input.baseURL, current.signal);
-        const active = await input.active();
-        if (turn !== generation || closed) return;
-        if (key(active) !== key(connection)) { await invalidate(); return; }
-        inventory = result; sourceConnection = connection;
-        for (const message of mapInventory(result, metadata()).diagnostics) input.report(message);
-        await input.reload();
-      } catch {
-        if (turn !== generation || closed) return;
-        await invalidate();
-        input.report("Model catalog unavailable; verify the installed uv-managed helper, compatible OpenCode V2/bridge versions and Vibe OIDC connection, then retry.");
+        const activeConnection = connection;
+        if ((inventory !== undefined || sourceConnection !== undefined) && key(activeConnection) !== key(sourceConnection)) {
+          clearOwnDeadline();
+          await Promise.race([publish(turn, { kind: "clear" }), closedRun, superseded]);
+          if (closed || turn !== generation) return;
+          armDeadline();
+        }
+        const discover = async (): Promise<CatalogUpdate | undefined> => {
+          try {
+            const status = await input.bridge.request("status", {}, current);
+            if (turn !== generation || closed) return;
+            if (!status.config_match || !status.signed_in) {
+              return { kind: "clear", diagnostic: "Model discovery requires current Vibe OIDC sign-in matching the configured audience; connect using Vibe OIDC." };
+            }
+            const result = await discoverInventory(input.fetch, input.baseURL, current);
+            if (turn !== generation || closed) return;
+            const active = await input.active();
+            if (turn !== generation || closed) return;
+            if (!active || key(active) !== key(activeConnection)) return { kind: "clear" };
+            return { kind: "replace", inventory: result, connection: activeConnection, diagnostics: mapInventory(result, metadata()).diagnostics };
+          } catch {
+            if (turn !== generation || closed) return;
+            return { kind: "clear", diagnostic: "Model catalog unavailable; verify the installed uv-managed helper, compatible OpenCode V2/bridge versions and Vibe OIDC connection, then retry." };
+          }
+        };
+        let update: CatalogUpdate | undefined;
+        try {
+          update = await Promise.race([discover(), expired, closedRun, superseded]);
+        } finally {
+          clearOwnDeadline();
+        }
+        if (!update || closed || turn !== generation) return;
+        await Promise.race([publish(turn, update), closedRun, superseded]);
       } finally {
-        if (armed !== undefined && deadline === armed) clearDeadline();
+        clearOwnDeadline();
+        lifetime.signal.removeEventListener("abort", onClose);
+        resolveClosed();
+        resolveSuperseded();
+        if (supersede === resolveSuperseded) supersede = undefined;
       }
   }
   return {
@@ -218,14 +322,35 @@ export function createModelCatalog(input: {
       // canonical catalog is available, without doing IO inside the transform.
       return inventory && sourceConnection ? { models: mapInventory(inventory, metadata()).models, sourceConnection } : { models: [] };
     },
-    close() { closed = true; generation++; controller?.abort(); clearDeadline(); clear(); },
+    close() {
+      if (closed) return;
+      closed = true;
+      generation++;
+      lifetime.abort();
+      clearDeadline();
+      clear();
+    },
     async refresh() {
       if (closed) return;
       pending = run();
       // Setup and event callers wait for the latest generation, including a
-      // replacement started while their own request was being cancelled.
+      // replacement started while their own request was being superseded. A
+      // superseded failure must not reject the caller before that replacement
+      // settles; only the latest observed generation's failure is surfaced.
       let observed: Promise<void>;
-      do { observed = pending; await observed; } while (!closed && observed !== pending);
+      let failed: boolean;
+      let failure: unknown;
+      do {
+        observed = pending;
+        try {
+          await observed;
+          failed = false;
+        } catch (error) {
+          failed = true;
+          failure = error;
+        }
+      } while (!closed && observed !== pending);
+      if (failed) throw failure;
     },
   };
 }

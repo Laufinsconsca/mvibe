@@ -13,8 +13,10 @@ import { registerRequestContext } from "./request-context.js";
 
 export type RegistrationContext = Pick<Plugin.Context, "provider" | "integration" | "options" | "aisdk" | "event" | "session" | "app">;
 
-function settings(options: Plugin.Context["options"]): { command: HelperCommand; audience: string; existingVibe: boolean; rateLimit: RateLimitOptions } {
+function settings(options: Plugin.Context["options"]): { command: HelperCommand; audience: string; existingVibe: boolean; rateLimit: RateLimitOptions; initialRefreshTimeoutMs: number } {
   if (options.authSource !== undefined && options.authSource !== "oidc" && options.authSource !== "existing-vibe") throw new BridgeError("setup", "Configure authSource as existing-vibe or oidc.");
+  const initialRefreshTimeoutMs = options.initialRefreshTimeoutMs === undefined ? 5_000 : options.initialRefreshTimeoutMs;
+  if (!Number.isSafeInteger(initialRefreshTimeoutMs) || initialRefreshTimeoutMs <= 0 || initialRefreshTimeoutMs > 30_000) throw new BridgeError("setup", "Configure initialRefreshTimeoutMs as an integer between 1 and 30000.");
   // Rate-limit pacing and hold bounds (Req 4.7); an invalid field fails setup naming rateLimit.<field> (Req 3.4).
   const rateLimit = parseRateLimitOptions(options.rateLimit);
   const existingVibe = options.authSource === "existing-vibe";
@@ -28,7 +30,7 @@ function settings(options: Plugin.Context["options"]): { command: HelperCommand;
   const uv = /^uv(\.exe)?$/i.test(name);
   if (uv ? args[0] !== "run" || !args.includes("--offline") || !args.includes("--no-sync") : !isAbsolute(command.executable) || !/^python(?:\d+(?:\.\d+)*)?(\.exe)?$/i.test(name) || /windowsapps/i.test(command.executable)) throw new BridgeError("setup");
   if (args.length < 3 || !["-m", "--module"].includes(args.at(-3)!) || args.at(-2) !== "mvibe_auth" || !(args.at(-1) === "bridge" || (existingVibe && args.at(-1) === "bridge-vibe"))) throw new BridgeError("setup", "Configure helperCommand with an installed uv-managed runtime ending in -m mvibe_auth bridge (or bridge-vibe with authSource existing-vibe).");
-  return { command: { executable: command.executable, args: [...args.slice(0, -1), existingVibe ? "bridge-vibe" : "bridge"] }, audience, existingVibe, rateLimit };
+  return { command: { executable: command.executable, args: [...args.slice(0, -1), existingVibe ? "bridge-vibe" : "bridge"] }, audience, existingVibe, rateLimit, initialRefreshTimeoutMs };
 }
 
 /** Registration phases in setup order; a failing phase names itself (3.1). */
@@ -44,7 +46,7 @@ function registrationPhaseFailure(phase: RegistrationPhase, error: unknown): Bri
 }
 
 export async function setupVibe(ctx: RegistrationContext) {
-  const { command, audience, existingVibe, rateLimit } = settings(ctx.options);
+  const { command, audience, existingVibe, rateLimit, initialRefreshTimeoutMs } = settings(ctx.options);
   const baseURL = providerBaseURL(audience);
   const bridge = new StdioBridge({ command, audience });
   const providerID = Provider.ID.make("vibe-oidc");
@@ -90,17 +92,31 @@ export async function setupVibe(ctx: RegistrationContext) {
     phase = undefined;
     const updates = ctx.event.subscribe({ types: ["integration.updated", "credential.updated", "credential.switched"], signal: events.signal });
     void (async () => {
-      try { for await (const _event of updates) { if (events.signal.aborted) break; await catalog.refresh(); } }
-      catch { if (!events.signal.aborted) console.warn("Vibe OIDC catalog updates unavailable; verify compatible OpenCode V2 versions and reload the provider."); }
+      try {
+        for await (const _event of updates) {
+          if (events.signal.aborted) break;
+          // Do not serialize event consumption behind publication: a host reload
+          // can outlive discovery, and the next credential event must be able to
+          // start a newer generation that supersedes it.
+          void catalog.refresh().catch(() => {
+            if (!events.signal.aborted) console.warn("Vibe OIDC catalog refresh failed; waiting for the next credential or connection event.");
+          });
+        }
+      } catch {
+        if (!events.signal.aborted) console.warn("Vibe OIDC catalog updates unavailable; verify compatible OpenCode V2 versions and reload the provider.");
+      }
     })();
-    // Registration ends here: the first catalog refresh runs concurrently with
-    // the host finishing plugin load, so no helper process, credential read or
-    // network request can delay or abandon registration. The catalog reports
-    // its own attempt failures; this defensive catch covers the unexpected
-    // rejection path (for example an invalidate-then-reload failure escaping
-    // the catalog's own reporting), so the provider stays registered and no
-    // unhandled rejection can escape setup.
-    void catalog.refresh().catch(() => console.warn("Vibe OIDC model catalog refresh failed unexpectedly; provider registration is unaffected; verify compatible OpenCode V2/bridge versions and reload the provider to retry discovery."));
+    // Give an already-active connection a bounded chance to publish its initial
+    // inventory before the host resolves a configured model. Discovery and host
+    // publication can both outlive this budget; after it expires registration
+    // still completes, the refresh continues in the background, and later
+    // credential events can supersede it. No connection resolves immediately.
+    const initialRefresh = catalog.refresh().catch(() => console.warn("Vibe OIDC model catalog refresh failed unexpectedly; provider registration is unaffected; verify compatible OpenCode V2/bridge versions and reload the provider to retry discovery."));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), initialRefreshTimeoutMs); });
+    const outcome = await Promise.race([initialRefresh.then(() => "ready" as const), timeout]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (outcome === "timeout") console.warn(`Vibe OIDC initial model catalog refresh timed out after ${initialRefreshTimeoutMs}ms; provider registration is unaffected, discovery continues in the background.`);
   } catch (error) {
     try { await cleanup(); } catch { /* Report the fixed setup diagnostic below. */ }
     throw phase === undefined ? new BridgeError("setup", "Vibe OIDC registration failed; install a compatible OpenCode V2 host/plugin pair and configure an installed uv-managed helper runtime.") : registrationPhaseFailure(phase, error);

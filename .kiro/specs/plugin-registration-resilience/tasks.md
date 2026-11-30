@@ -1,7 +1,7 @@
 # Implementation Plan
 
 - [ ] 1. Bounded model-catalog attempts with classified diagnostics
-- [x] 1.1 Add per-attempt deadline to the model catalog: optional deadline (default 30s) and injectable timer; arm at attempt start, clear on settle/supersede/close; on expiry mark the attempt's generation stale, report a timeout diagnostic naming the deadline, keep the last-good model list, and discard late results; the deadline must never abort the shared helper session (only close() aborts).
+- [x] 1.1 Add per-attempt deadline to the model catalog: optional deadline (default 30s) and injectable timer; arm at attempt start, clear on settle/supersede/close; on expiry mark the attempt's generation stale, report a timeout diagnostic naming the deadline, keep the last-good model list, and discard late results; deadline and supersede must never abort the shared helper session (only close() aborts).
   - Unit test with a never-settling discovery fetch and a fake timer: timeout diagnostic reported, last-good list retained, late result discarded when it settles, timer cleared, bridge abort never invoked.
   - Unit test: a follow-up refresh() after a timed-out or failed attempt starts a new attempt (failures are not cached).
   - _Boundary: ModelCatalog_
@@ -15,9 +15,9 @@
   - Unit test: after construction (no refresh yet) and after a failed attempt, the pending diagnostic is present and not duplicated.
   - _Boundary: ModelCatalog_
   - _Requirements: 1.3, 1.4_
-- [ ] 2. Non-blocking provider registration with step-labeled failures
-- [x] 2.1 (P) Start the first model-catalog refresh without awaiting it; plugin setup resolves after the synchronous registration transforms only, with a defensive catch that reports unexpected refresh-loop rejections; no helper process spawn and no network on the registration path.
-  - Setup unit test: setup resolves while the refresh promise is gated; bridge-spawn spy records zero spawns.
+- [ ] 2. Bounded provider registration with step-labeled failures
+- [x] 2.1 (P) Await the first model-catalog refresh only up to `initialRefreshTimeoutMs` (default 5000); plugin setup resolves when initial publication completes inside the budget or when the budget expires, with a defensive catch for unexpected refresh-loop rejections. After timeout the refresh continues in the background and later credential events may supersede it.
+  - Setup unit tests: initial publication inside the budget is visible before setup resolves; hung discovery/publication cannot block setup beyond the budget; background discovery continues after timeout.
   - _Boundary: Setup orchestration_
   - _Requirements: 1.1, 1.2, 1.4, 4.1_
 - [x] 2.2 Label each registration phase (request-context, provider-transform, integration-transform, aisdk-hook); on failure throw an error whose message names the failing phase and attaches the original error as cause, replacing the current generic-only setup message.

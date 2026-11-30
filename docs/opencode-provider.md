@@ -12,10 +12,14 @@ See [diagnostic fields and limits](tool-compatibility.md#diagnose-the-proxy-rout
 If a live checkout rebuild produces `Authentication helper is disposed`, finish
 the build and run `opencode service restart`, then reconnect the app. OpenCode
 2.2.5 can retain a cached SDK across plugin reloads after disposing its helper;
-reopening the window alone may retain the background service. A private CLI
-test can use `--standalone` instead. Existing credentials can be reused. Avoid
-rebuilding the installed checkout during an active request; the release archive
-provides a separate prebuilt installation path.
+reopening the window alone may retain the background service. T3 Code uses a
+separate private `opencode-cli.exe serve --port=<ephemeral-port>` process, so the
+shared service restart does not clear its cached SDK; reload that server with
+`opencode api --server http://127.0.0.1:<port> post /api/location/reload` or fully
+restart T3 Code. A private CLI test can use `--standalone` instead. Existing
+credentials can be reused. Avoid rebuilding the installed checkout during an
+active request; the release archive provides a separate prebuilt installation
+path.
 
 The selectable display name is **Mistral-Vibe**; the stable provider ID remains
 `vibe-oidc`. This direct route uses the Python authentication library and does not need the
@@ -96,6 +100,14 @@ Prepare that project/environment first. Request handling never installs Python,
 libraries or dependencies. On Windows the helper supervisor requires Windows 10+
 native Job Objects and tracks only its owned process tree.
 
+`initialRefreshTimeoutMs` bounds how long setup waits for an already-active
+connection's first catalog publication. It defaults to `5000` and accepts an
+integer from `1` through `30000`. If the budget expires, registration still
+completes, a timeout diagnostic is logged, and discovery continues in the
+background; later credential events can supersede it. This prevents a hung host
+reload from blocking provider activation while still giving normal cold starts
+a chance to publish models before model selection.
+
 With `authSource: "existing-vibe"`, the provider changes the configured terminal
 `bridge` argument to `bridge-vibe` and connects through `login-vibe`. An explicit
 terminal `bridge-vibe` is also supported in this mode. The native credential is
@@ -175,10 +187,13 @@ fails with the provider's error, as in Vibe.
 
 If OpenCode reports `Authentication helper is disposed`, restart its background
 service with `opencode service restart`. This indicates a closed plugin instance,
-not proof that the native Vibe login expired. Keep the installed release outside
-the development checkout and do not edit or rebuild the loaded plugin. After
-restarting, use `opencode models` to verify discovery; fully quit and reopen
-Desktop if its picker still shows a stale catalog.
+not proof that the native Vibe login expired. T3 Code owns a separate private
+server on an ephemeral loopback port; for T3, call
+`opencode api --server http://127.0.0.1:<port> post /api/location/reload` or fully
+quit/reopen T3 instead. Keep the installed release outside the development
+checkout and do not edit or rebuild the loaded plugin. After restarting, use
+`opencode models` to verify discovery; fully quit and reopen Desktop if its
+picker still shows a stale catalog.
 
 ## Loopback proxy uses the same existing Vibe login
 
