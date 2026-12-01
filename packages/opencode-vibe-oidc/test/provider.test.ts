@@ -110,6 +110,20 @@ test.each([401, 429, 503])("native host retry control preserves upstream %s stat
  expect(upstream.headers.get("x-should-retry")).toBe("true"); expect(f.sent).toHaveLength(1);
 });
 
+test.each([520, 521, 522, 523, 524])("transient Cloudflare %s permits pre-inference host retry with the upstream payload and delay", async status => {
+ const f = fixture();
+ const payload = "<html>synthetic Cloudflare origin failure</html>";
+ const upstream = new Response(payload, { status, headers: { "content-type": "text/html", "retry-after": "60", "x-should-retry": "false" } });
+ f.response(upstream);
+ const result = await f.fetch(url);
+ expect(result.status).toBe(status);
+ expect(result.headers.get("x-should-retry")).toBe("true");
+ expect(result.headers.get("retry-after")).toBe("60");
+ expect(result.headers.get("content-type")).toBe("text/html");
+ expect(await result.text()).toBe(payload);
+ expect(f.sent).toHaveLength(1);
+});
+
 test("abort reaches a pending resolve and an in-flight transport", async () => {
  const f = fixture(); const controller = new AbortController();
  f.snapshot(async (_target, signal) => new Promise((_resolve, reject) => { expect(signal).toBeDefined(); signal!.addEventListener("abort", () => reject(new BridgeError("cancelled")), { once: true }); controller.abort(); }));

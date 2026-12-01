@@ -20,6 +20,10 @@ const GATE_KEY_LIMIT = 128;
 // str.isprintable() rejects, so a key matches the proxy's key_for.
 const NON_PRINTABLE = /(?!\x20)[\p{C}\p{Z}]/gu;
 const rateLimitedHint = "Upstream rate limit persisted beyond rateLimit.maxWaitMs or rateLimit.maxQueue; lower session concurrency or configure rateLimit.requestsPerSecond.";
+// Cloudflare origin failures arrive before any model output reaches the host and are
+// transient by nature. Let the native host retry these with its own bounded backoff
+// and Retry-After handling; every other response keeps the no-replay override.
+const TRANSIENT_ORIGIN_STATUSES = new Set([520, 521, 522, 523, 524]);
 
 /** Independent outbound guard; the shared library remains the authority for auth. */
 export function providerBaseURL(audience: string): string {
@@ -169,8 +173,11 @@ export function createProviderFetch(bridge: Pick<StdioBridge, "request">, audien
       // OpenCode V2's native retry policy reads this response control header;
       // SDK maxRetries alone does not govern host-level one-shot/session retries.
       // Keep upstream status/body/stream intact, including cancellation ownership.
+      // Only Cloudflare origin failures are safe to retry automatically: they are
+      // reported before model output, whereas replaying other failures could
+      // duplicate a model call whose result was already produced.
       const responseHeaders = new Headers(response.headers);
-      responseHeaders.set("x-should-retry", "false");
+      responseHeaders.set("x-should-retry", TRANSIENT_ORIGIN_STATUSES.has(response.status) ? "true" : "false");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders });
     } catch (error) {
       if (signal?.aborted || error instanceof BridgeError && error.code === "cancelled") {

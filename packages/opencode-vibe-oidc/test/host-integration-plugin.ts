@@ -17,7 +17,7 @@ export default Plugin.define({ id: "vibe-consumer-integration", async setup(ctx)
   const evidence = String(ctx.options.evidence), rotation = String(ctx.options.rotation);
   const checks: Record<string, boolean> = {};
   let inference = 0, models = 0, sdkCalls = 0, languageCalls = 0;
-  let mode = "text", upstreamFinished = false, cancelled = false;
+  let mode = "text", upstreamFinished = false, cancelled = false, cloudflareRetries = 0;
   let release: (() => void) | undefined;
   // Gated discovery: every authenticated /models fetch parks on one controllable
   // promise until released, so the run proves registration completed and the
@@ -100,6 +100,7 @@ export default Plugin.define({ id: "vibe-consumer-integration", async setup(ctx)
       return new Response(frame(delta, null) + frame({}, toolResult ? "stop" : "tool_calls") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
     }
     if (mode === "401" || mode === "503") return Response.json({ error: { message: "synthetic rejection" } }, { status: Number(mode) });
+    if (mode === "520" && cloudflareRetries++ === 0) return new Response("<html>synthetic Cloudflare origin failure</html>", { status: 520, headers: { "content-type": "text/html", "retry-after": "1" } });
     if (!body.stream) return Response.json({ id: "synthetic", object: "chat.completion", created: 0, model: "synthetic-model", choices: [{ index: 0, message: { role: "assistant", content: "synthetic answer" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
     upstreamFinished = false;
     const chunk = (delta: unknown, finish_reason: string | null = null) => encoder.encode("data: " + JSON.stringify({ id: "synthetic", object: "chat.completion.chunk", created: 0, model: "synthetic-model", choices: [{ index: 0, delta, finish_reason }] }) + "\n\n");
@@ -310,6 +311,12 @@ export default Plugin.define({ id: "vibe-consumer-integration", async setup(ctx)
         checks["noSessionReplay" + status] = true;
       } finally { failureEvents.abort(); await observeFailure; await ctx.session.interrupt({ sessionID: rejectedSession.id }); }
     }
+    mode = "520"; cloudflareRetries = 0;
+    const retryBefore = inference;
+    const retried = await ctx.experimental.generate.text({ model, prompt: "synthetic" });
+    assert.equal(retried.text, "first synthetic chunk");
+    assert.equal(inference - retryBefore, 2, "host must retry transient Cloudflare 520 once");
+    checks.cloudflare520Retry = true;
     checks.customSDKCalled = sdkCalls > 0 && languageCalls > 0 && inference >= 5;
     assert.ok(checks.customSDKCalled);
   } catch (error) {

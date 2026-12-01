@@ -119,7 +119,7 @@ The initial file plan was refined into the following internal boundaries during 
 | docs/live-results.md | Explicitly unverified live evidence record |
 | docs/live-evidence-template.json | Structured per-consumer/per-operation results |
 
-V2 provider definitions use the `aisdk:` package selector. The adapter adds the host-supported `x-should-retry: false` response header while preserving status, payload and body streaming; SDK construction options alone do not suppress native host replay. The private bridge API version follows the independent library distribution (0.1.0), not Vibe provenance (3.0.4). Credential change events invalidate the account-bound catalog. These contracts were verified with the actual isolated host in task 8.1.
+V2 provider definitions use the `aisdk:` package selector. The adapter adds the host-supported `x-should-retry: false` response header while preserving status, payload and body streaming; SDK construction options alone do not suppress native host replay. Cloudflare origin failures `520`–`524` are the exception: they are marked `x-should-retry: true` because they occur before model output, allowing the host's bounded backoff and `Retry-After` handling instead of immediately failing the turn. The private bridge API version follows the independent library distribution (0.1.0), not Vibe provenance (3.0.4). Credential change events invalidate the account-bound catalog. These contracts were verified with the actual isolated host in task 8.1.
 
 ### Modified Files
 - proxy.py: consume AuthSession, application factory/test injection, error normalization and streaming owner; retain CLI.
