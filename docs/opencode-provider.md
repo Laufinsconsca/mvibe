@@ -214,9 +214,12 @@ on stderr. Add `--log` to the proxy command for safe structlog `proxy_request`
 events on stdout. Status 422 hints point to tool schema and reasoning history
 serialization; provider 401 guidance follows its configured authentication source.
 Neither mode logs request or
-response bodies, credentials, URLs or exception text, nor automatically retries
-inference. Plugin events end at response headers, so they do not establish SSE
-completion. See [diagnostic fields and limitations](tool-compatibility.md#diagnose-the-proxy-route)
+response bodies, credentials, URLs or exception text. Deterministic failures are
+not retried automatically. Cloudflare origin failures `520`–`524` are reported
+before model output and are marked retryable for the host's bounded pre-inference
+retry policy, which honors `Retry-After`. Plugin events end at response headers,
+so they do not establish SSE completion. See
+[diagnostic fields and limitations](tool-compatibility.md#diagnose-the-proxy-route)
 and [observed live results](live-results.md).
 
 For an OpenAI-compatible client configure base URL
@@ -256,7 +259,8 @@ See [README](../README.md) for the complete offline runner and preparation.
 `test/host-integration.ts` loads this plugin in an isolated real pinned host with
 synthetic login/helper/fetch responses. It verifies marker persistence, current
 credentials, models, incremental streaming, tools, cancellation and no retry after
-401/503. No live account is exercised. [Consumer evidence](consumer-integration.md)
+401/503, while transient Cloudflare `520`–`524` permit host retry. No live account
+is exercised. [Consumer evidence](consumer-integration.md)
 separates startup from host evidence. Browser registration, real subscription,
 live refresh and inference compatibility remain unverified.
 
